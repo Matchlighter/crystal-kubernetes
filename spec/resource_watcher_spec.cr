@@ -92,6 +92,45 @@ describe Kubernetes::ResourceWatcher do
     server.try(&.close)
   end
 
+  it "reconnects when the connection stalls without being closed" do
+    request_count = Atomic(Int32).new(0)
+    stall = Channel(Nil).new
+    server = HTTP::Server.new do |context|
+      request_number = request_count.add(1)
+      context.response.content_type = "application/json"
+      context.response.puts watch_event("ADDED", "item-#{request_number}", (request_number + 1).to_s)
+      context.response.flush
+      # Never end the response, like a peer that vanished without a FIN/RST
+      stall.receive?
+    end
+    address = server.bind_tcp("127.0.0.1", 0)
+    spawn server.listen
+
+    client = Kubernetes::Client.new(
+      server: URI.parse("http://#{address}"),
+      token: -> { "" },
+      tls: nil,
+    )
+    watcher = Kubernetes::ResourceWatcher(WatchSpecResource).new(
+      client,
+      "/items",
+      URI::Params{"timeoutSeconds" => "1"},
+      read_timeout_grace: 100.milliseconds,
+    )
+    events = Channel(String).new
+    watcher.on_change { |watch| events.send(watch.object.metadata.name) }
+
+    spawn watcher.start_watching!
+
+    receive_with_timeout(events).should eq("item-0")
+    receive_with_timeout(events).should eq("item-1")
+  ensure
+    stall.try(&.close)
+    watcher.try(&.close)
+    client.try(&.close)
+    server.try(&.close)
+  end
+
   it "clears and rebuilds a synced store after resource-version expiry" do
     requested_versions = Channel(String).new(3)
     request_count = Atomic(Int32).new(0)

@@ -19,7 +19,9 @@ module Kubernetes
       Closed
     end
 
-    def initialize(@k8s_client : Client, @api_path : String, @params : URI::Params = URI::Params.new)
+    # `read_timeout_grace` is how long past `timeoutSeconds` to wait for the API
+    # server to end the watch before treating the connection as dead.
+    def initialize(@k8s_client : Client, @api_path : String, @params : URI::Params = URI::Params.new, *, @read_timeout_grace : Time::Span = 30.seconds)
       @mutex = Mutex.new
       @state = State::Ready
       @log = @k8s_client.logger
@@ -63,10 +65,15 @@ module Kubernetes
       params["resourceVersion"] ||= "0"
       params["timeoutSeconds"] ||= "6000"
 
+      # The server ends every watch after `timeoutSeconds`, so a read blocked for
+      # longer means the connection died without a FIN/RST. Without this limit
+      # the read would block forever.
+      read_timeout = params["timeoutSeconds"].to_i64.seconds + @read_timeout_grace
+
       latest_response = nil
 
       loop do
-        break unless client = active_client
+        break unless client = active_client(read_timeout)
 
         client.get "#{@api_path}?#{params}" do |response|
           latest_response = response
@@ -130,7 +137,7 @@ module Kubernetes
         reset_client
       rescue ex : IO::EOFError
         # Server closed the connection after the timeout
-      rescue ex : IO::Error
+      rescue ex : IO::Error | OpenSSL::SSL::Error
         return nil unless watching?
 
         @log.warn { ex }
@@ -166,10 +173,12 @@ module Kubernetes
     end
 
     # Watches need a dedicated connection so close can interrupt a blocked read.
-    private def active_client : HTTP::Client?
+    private def active_client(read_timeout : Time::Span) : HTTP::Client?
       @mutex.synchronize do
         return nil unless @state == State::Watching
-        @dedicated_client ||= @k8s_client.create_http_client
+        @dedicated_client ||= @k8s_client.create_http_client.tap do |client|
+          client.read_timeout = read_timeout
+        end
       end
     end
 
